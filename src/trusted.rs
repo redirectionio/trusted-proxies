@@ -52,7 +52,10 @@ pub(crate) fn unquote(val: &str) -> &str {
 
 /// Remove port and IPv6 square brackets from a peer specification.
 pub(crate) fn bare_address(val: &str) -> &str {
-    if val.starts_with('[') {
+    // a bare IPv6 address, as written in X-Forwarded-For, has no port to remove
+    if val.parse::<IpAddr>().is_ok() {
+        val
+    } else if val.starts_with('[') {
         val.split("]:")
             .next()
             .map(|s| s.trim_start_matches('[').trim_end_matches(']'))
@@ -626,6 +629,19 @@ mod tests {
         let trusted = Trusted::from("127.0.0.1".parse().unwrap(), &request, &config);
         assert_eq!(trusted.ip(), "2001:db8:cafe::17".parse::<IpAddr>().unwrap());
         assert!(trusted.ip().is_ipv6());
+    }
+
+    #[test]
+    fn x_forwarded_for_bare_ipv6() {
+        let mut request = Request::get("/").body(()).unwrap();
+        request.headers_mut().insert(
+            header::HeaderName::from_static("x-forwarded-for"),
+            "2001:db8::1".parse().unwrap(),
+        );
+
+        let trusted = Trusted::from("10.0.0.1".parse().unwrap(), &request, &Config::default());
+
+        assert_eq!(trusted.ip(), "2001:db8::1".parse::<IpAddr>().unwrap());
     }
 
     #[test]
