@@ -28,6 +28,7 @@ fn main() {
  * Use the `Forwarded` header to extract the client ip address and other informations in priority.
  * Fall back to the `X-Forwarded-For` header if the `Forwarded` header is not present or not trusted.
  * Can extract information from the `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-By` headers if they are trusted.
+ * Can give the whole chain of addresses of the request, without the hops of the proxies to collapse, to pass it on.
 
 ## Implementation
 
