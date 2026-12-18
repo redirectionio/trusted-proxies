@@ -2,6 +2,39 @@ use core::net::IpAddr;
 
 use ipnet::{AddrParseError, IpNet};
 
+const LOCAL_NETWORKS: [&str; 6] = [
+    // IPV4 Loopback
+    "127.0.0.0/8",
+    // IPV4 Private Networks
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    // IPV6 Loopback
+    "::1/128",
+    // IPV6 Private network
+    "fd00::/8",
+];
+
+/// Error returned when a proxy cannot be collapsed
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollapseError {
+    /// The proxy is not an IP address or a CIDR
+    InvalidAddress(AddrParseError),
+    /// The proxy is not covered by the trusted proxies: only a trusted hop can be collapsed
+    NotTrusted,
+}
+
+impl core::fmt::Display for CollapseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidAddress(error) => write!(f, "invalid proxy address: {error}"),
+            Self::NotTrusted => write!(f, "only a trusted proxy can be collapsed"),
+        }
+    }
+}
+
+impl core::error::Error for CollapseError {}
+
 /// Config for trusted proxies extractor
 ///
 /// By default, it trusts the following:
@@ -24,6 +57,7 @@ use ipnet::{AddrParseError, IpNet};
 #[derive(Debug, Clone)]
 pub struct Config {
     trusted_ips: Vec<IpNet>,
+    collapsed_ips: Vec<IpNet>,
     pub(crate) is_forwarded_trusted: bool,
     pub(crate) is_x_forwarded_for_trusted: bool,
     pub(crate) is_x_forwarded_host_trusted: bool,
@@ -42,6 +76,7 @@ impl Config {
     pub fn new() -> Self {
         Self {
             trusted_ips: Vec::new(),
+            collapsed_ips: Vec::new(),
             is_forwarded_trusted: false,
             is_x_forwarded_for_trusted: false,
             is_x_forwarded_host_trusted: false,
@@ -53,18 +88,11 @@ impl Config {
     /// Create a new TrustedProxies instance with local and private networks ip trusted and FORWARDED / X-Forwarded-For headers trusted
     pub fn new_local() -> Self {
         Self {
-            trusted_ips: vec![
-                // IPV4 Loopback
-                "127.0.0.0/8".parse().unwrap(),
-                // IPV4 Private Networks
-                "10.0.0.0/8".parse().unwrap(),
-                "172.16.0.0/12".parse().unwrap(),
-                "192.168.0.0/16".parse().unwrap(),
-                // IPV6 Loopback
-                "::1/128".parse().unwrap(),
-                // IPV6 Private network
-                "fd00::/8".parse().unwrap(),
-            ],
+            trusted_ips: LOCAL_NETWORKS
+                .iter()
+                .map(|net| net.parse().unwrap())
+                .collect(),
+            collapsed_ips: Vec::new(),
             is_forwarded_trusted: true,
             is_x_forwarded_for_trusted: true,
             is_x_forwarded_host_trusted: false,
@@ -77,21 +105,39 @@ impl Config {
     ///
     /// proxy can be an IP address or a CIDR
     pub fn add_trusted_ip(&mut self, proxy: &str) -> Result<(), AddrParseError> {
-        match proxy.parse() {
-            Ok(v) => {
-                self.trusted_ips.push(v);
+        self.trusted_ips.push(parse_net(proxy)?);
 
-                Ok(())
-            }
-            Err(e) => match proxy.parse::<IpAddr>() {
-                Ok(v) => {
-                    self.trusted_ips.push(IpNet::from(v));
+        Ok(())
+    }
 
-                    Ok(())
-                }
-                _ => Err(e),
-            },
+    /// Collapse a trusted proxy in the [`Chain`](crate::Chain) of a request
+    ///
+    /// The hops added by a collapsed proxy are removed from the end of the chain, so that the proxies in
+    /// front of an application appear as a single one. A proxy must be trusted before being collapsed, as
+    /// a hop written by an untrusted one could be forged.
+    ///
+    /// proxy can be an IP address or a CIDR
+    pub fn add_collapsed_ip(&mut self, proxy: &str) -> Result<(), CollapseError> {
+        let net = parse_net(proxy).map_err(CollapseError::InvalidAddress)?;
+
+        if !self
+            .trusted_ips
+            .iter()
+            .any(|trusted| trusted.contains(&net))
+        {
+            return Err(CollapseError::NotTrusted);
         }
+
+        self.collapsed_ips.push(net);
+
+        Ok(())
+    }
+
+    /// Collapse the local and private networks, see [`Config::add_collapsed_ip`]
+    pub fn collapse_local(&mut self) -> Result<(), CollapseError> {
+        LOCAL_NETWORKS
+            .iter()
+            .try_for_each(|net| self.add_collapsed_ip(net))
     }
 
     /// Check if a remote address is trusted given the list of trusted proxies
@@ -103,6 +149,17 @@ impl Config {
         }
 
         false
+    }
+
+    /// Check if a hop is removed from the end of a [`Chain`](crate::Chain)
+    ///
+    /// Only a trusted proxy is collapsed, even if the list of trusted proxies changed after.
+    pub fn is_ip_collapsed(&self, remote_addr: &IpAddr) -> bool {
+        self.is_ip_trusted(remote_addr)
+            && self
+                .collapsed_ips
+                .iter()
+                .any(|proxy| proxy.contains(remote_addr))
     }
 
     /// Trust the `Forwarded` header
@@ -159,4 +216,35 @@ impl Config {
     pub fn trust_x_forwarded_by(&mut self) {
         self.is_x_forwarded_by_trusted = true;
     }
+
+    /// Do not trust the `Forwarded` header, trusted by [`Config::new_local`]
+    pub fn distrust_forwarded(&mut self) {
+        self.is_forwarded_trusted = false;
+    }
+
+    /// Do not trust the `X-Forwarded-For` header, trusted by [`Config::new_local`]
+    pub fn distrust_x_forwarded_for(&mut self) {
+        self.is_x_forwarded_for_trusted = false;
+    }
+
+    /// Do not trust the `X-Forwarded-Host` header
+    pub fn distrust_x_forwarded_host(&mut self) {
+        self.is_x_forwarded_host_trusted = false;
+    }
+
+    /// Do not trust the `X-Forwarded-Proto` header
+    pub fn distrust_x_forwarded_proto(&mut self) {
+        self.is_x_forwarded_proto_trusted = false;
+    }
+
+    /// Do not trust the `X-Forwarded-By` header
+    pub fn distrust_x_forwarded_by(&mut self) {
+        self.is_x_forwarded_by_trusted = false;
+    }
+}
+
+fn parse_net(proxy: &str) -> Result<IpNet, AddrParseError> {
+    proxy
+        .parse()
+        .or_else(|error| proxy.parse::<IpAddr>().map(IpNet::from).map_err(|_| error))
 }

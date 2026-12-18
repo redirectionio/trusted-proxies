@@ -46,12 +46,12 @@ pub struct TrustedOwned {
 }
 
 /// Trim whitespace then any quote marks.
-fn unquote(val: &str) -> &str {
+pub(crate) fn unquote(val: &str) -> &str {
     val.trim().trim_start_matches('"').trim_end_matches('"')
 }
 
 /// Remove port and IPv6 square brackets from a peer specification.
-fn bare_address(val: &str) -> &str {
+pub(crate) fn bare_address(val: &str) -> &str {
     if val.starts_with('[') {
         val.split("]:")
             .next()
